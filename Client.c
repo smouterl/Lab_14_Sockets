@@ -19,7 +19,7 @@
 // define some constants 
 #define MAX 256
 #define SERVER_HOST "localhost"
-#define SERVER_IP "172.28.103.78" //"127.0.0.1" $hostname -I
+#define SERVER_IP "10.100.15.118" // My private IP address on my LAN
 #define BUFLEN 256
 #define SERVER_PORT 1234
 
