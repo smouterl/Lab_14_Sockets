@@ -110,7 +110,7 @@ int main(void)
             fputs(response, stderr);
             status = EXIT_FAILURE;
         } else {
-            while (prompt("Enter command (balance, exit): ", request)) {
+            while (prompt("Enter command (withdraw <amount>, deposit <amount>, balance, exit): ", request)) {
                 if (!exchange(server, request, response)) {
                     status = EXIT_FAILURE;
                     break;

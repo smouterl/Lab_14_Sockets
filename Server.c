@@ -18,7 +18,8 @@
 #define SERVER_PORT 1234
 #define LINE_SIZE 256
 #define MAX_ACCOUNTS 100
-#define INITIAL_BALANCE_CENTS 100000
+#define CENTS_PER_DOLLAR 100
+#define INITIAL_BALANCE_CENTS (1000 * CENTS_PER_DOLLAR)
 
 typedef struct {
     int number;
@@ -59,6 +60,72 @@ static bool read_line(FILE *client, char line[LINE_SIZE])
     return true;
 }
 
+static bool parse_amount(const char *text, long long *amount)
+{
+    if (text[strspn(text, "0123456789.")] != '\0') {
+        return false;
+    }
+
+    char *fraction;
+    errno = 0;
+    long long dollars = strtoll(text, &fraction, 10);
+    if (errno == ERANGE || dollars > LLONG_MAX / CENTS_PER_DOLLAR) {
+        return false;
+    }
+
+    long long cents = 0;
+    if (*fraction == '.') {
+        fraction++;
+        size_t digits = strlen(fraction);
+        if (digits == 0 || digits > 2 || strspn(fraction, "0123456789") != digits) {
+            return false;
+        }
+        cents = strtoll(fraction, NULL, 10) * (digits == 1 ? 10 : 1);
+    }
+
+    if (dollars == LLONG_MAX / CENTS_PER_DOLLAR && cents > LLONG_MAX % CENTS_PER_DOLLAR) {
+        return false;
+    }
+
+    *amount = dollars * CENTS_PER_DOLLAR + cents;
+    return *amount > 0;
+}
+
+static int process_transaction(int sock, Account *account, char *line)
+{
+    const char *action = strtok(line, " \t");
+    if (action == NULL) {
+        return dprintf(sock, "Invalid command.\n");
+    }
+
+    bool withdrawing = strcmp(action, "withdraw") == 0;
+    if (!withdrawing && strcmp(action, "deposit") != 0) {
+        return dprintf(sock, "Invalid command.\n");
+    }
+
+    const char *amount_text = strtok(NULL, " \t");
+    long long amount;
+    if (amount_text == NULL || strtok(NULL, " \t") != NULL ||
+        !parse_amount(amount_text, &amount)) {
+        return dprintf(sock, "Enter a positive amount with up to two decimal places.\n");
+    }
+
+    if (withdrawing && amount > account->balance_cents) {
+        return dprintf(sock, "Insufficient funds. Current balance: $%lld.%02lld\n",
+                       account->balance_cents / CENTS_PER_DOLLAR,
+                       account->balance_cents % CENTS_PER_DOLLAR);
+    }
+    if (!withdrawing && amount > LLONG_MAX - account->balance_cents) {
+        return dprintf(sock, "Deposit exceeds the maximum balance.\n");
+    }
+
+    account->balance_cents += withdrawing ? -amount : amount;
+    return dprintf(sock, "%s of $%lld.%02lld successful. New balance: $%lld.%02lld\n",
+                   withdrawing ? "Withdrawal" : "Deposit", amount / CENTS_PER_DOLLAR,
+                   amount % CENTS_PER_DOLLAR, account->balance_cents / CENTS_PER_DOLLAR,
+                   account->balance_cents % CENTS_PER_DOLLAR);
+}
+
 static bool handle_client(FILE *client)
 {
     int sock = fileno(client);
@@ -92,9 +159,10 @@ static bool handle_client(FILE *client)
         int sent;
         if (strcmp(line, "balance") == 0) {
             sent = dprintf(sock, "Current balance: $%lld.%02lld\n",
-                           account->balance_cents / 100, account->balance_cents % 100);
+                           account->balance_cents / CENTS_PER_DOLLAR,
+                           account->balance_cents % CENTS_PER_DOLLAR);
         } else {
-            sent = dprintf(sock, "Invalid command.\n");
+            sent = process_transaction(sock, account, line);
         }
         if (sent < 0) {
             break;
