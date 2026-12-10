@@ -13,11 +13,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define SERVER_PORT 1234
 #define LINE_SIZE 256
 #define MAX_ACCOUNTS 100
+#define LOG_PATH "transaction_log.txt"
 #define CENTS_PER_DOLLAR 100
 #define INITIAL_BALANCE_CENTS (1000 * CENTS_PER_DOLLAR)
 
@@ -91,6 +93,38 @@ static bool parse_amount(const char *text, long long *amount)
     return *amount > 0;
 }
 
+static bool log_transaction(int account_number, const char *action,
+                            long long amount, long long balance)
+{
+    time_t now = time(NULL);
+    struct tm local_time;
+    char timestamp[64];
+    if (now == (time_t)-1 || localtime_r(&now, &local_time) == NULL ||
+        strftime(timestamp, sizeof(timestamp), "%a %b %e %H:%M:%S %Y", &local_time) == 0) {
+        fputs("Could not format the transaction timestamp.\n", stderr);
+        return false;
+    }
+
+    FILE *log = fopen(LOG_PATH, "a");
+    if (log == NULL) {
+        perror(LOG_PATH);
+        return false;
+    }
+
+    int written = fprintf(log, "%s\n - Account: %d - %s of $%lld.%02lld successful. "
+                          "New balance: $%lld.%02lld\n",
+                          timestamp, account_number, action,
+                          amount / CENTS_PER_DOLLAR, amount % CENTS_PER_DOLLAR,
+                          balance / CENTS_PER_DOLLAR, balance % CENTS_PER_DOLLAR);
+    int closed = fclose(log);
+    if (written < 0 || closed == EOF) {
+        perror(LOG_PATH);
+        return false;
+    }
+
+    return true;
+}
+
 static int process_transaction(int sock, Account *account, char *line)
 {
     const char *action = strtok(line, " \t");
@@ -119,9 +153,15 @@ static int process_transaction(int sock, Account *account, char *line)
         return dprintf(sock, "Deposit exceeds the maximum balance.\n");
     }
 
-    account->balance_cents += withdrawing ? -amount : amount;
+    const char *transaction = withdrawing ? "Withdrawal" : "Deposit";
+    long long new_balance = account->balance_cents + (withdrawing ? -amount : amount);
+    if (!log_transaction(account->number, transaction, amount, new_balance)) {
+        return dprintf(sock, "Transaction could not be logged. Try again.\n");
+    }
+
+    account->balance_cents = new_balance;
     return dprintf(sock, "%s of $%lld.%02lld successful. New balance: $%lld.%02lld\n",
-                   withdrawing ? "Withdrawal" : "Deposit", amount / CENTS_PER_DOLLAR,
+                   transaction, amount / CENTS_PER_DOLLAR,
                    amount % CENTS_PER_DOLLAR, account->balance_cents / CENTS_PER_DOLLAR,
                    account->balance_cents % CENTS_PER_DOLLAR);
 }
