@@ -1,93 +1,176 @@
 /**********************************************
-*  Filename: TCP Server.c
-*  Description: Basic TCP comms
-*  Author: Bob Turney
-*  Date: 3/7/2024
-*  Note: gcc -o Server Server.c
-*        ./Client
-*        ./Server
-***********************************************/  
+ * TCP banking server based on Bob Turney's
+ * TCP sockets example (3/7/2024).
+ ***********************************************/
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <netdb.h>
-#include <netinet/ip.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
 #include <unistd.h>
 
-// define some constants 
-#define MAX 256
-#define SERVER_HOST "localhost"
-#define SERVER_IP "10.100.15.118" // My private IP address on my LAN
-#define BUFLEN 256
 #define SERVER_PORT 1234
+#define LINE_SIZE 256
+#define MAX_ACCOUNTS 100
+#define INITIAL_BALANCE_CENTS 100000
 
-char line[BUFLEN];
-struct sockaddr_in server_addr, client_addr;
-int mysock, csock, r, len, n;
+typedef struct {
+    int number;
+    long long balance_cents;
+} Account;
 
-int server_init();
+static Account accounts[MAX_ACCOUNTS];
+static size_t account_count;
 
-int main (void)
+static Account *select_account(int number)
 {
-  char line[MAX];
-  server_init();
-  while (1) //Try to accept a client request
-  {
-    printf("server: accepting new connection ...\n");
-    len = sizeof(client_addr);
-    csock = accept(mysock, (struct sockaddr *)&client_addr, &len);
-    if (csock < 0)
-    {
-      printf("server accept error \n");
+    for (size_t i = 0; i < account_count; i++) {
+        if (accounts[i].number == number) {
+            return &accounts[i];
+        }
     }
-    printf("server accepted a client connection from \n");
-    //printf("Client: IP= %s port=%d", inet_ntoa(client_addr.sin_addr.s_addr), ntohs(client_addr.sin_port));
-    printf("Client: IP= %s port=%d \n", inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
-  
-  while(1)
-  {
-    //n = read(csock, line, MAX);
-    n = recvfrom(csock, line, MAX, 0, NULL, NULL);
-    if (n == 0)
-    {
-      printf("server client died, server loops\n");
-      close(csock);
-      break;
+
+    if (account_count == MAX_ACCOUNTS) {
+        return NULL;
     }
-    // show the string
-    printf("server read %s\n", line);
-    // write back to client
-    //n = write(csock, line, MAX);
-    n = sendto(csock, line, MAX, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
-    printf("server wrote %s\n", line);
-    if (!strcmp(line,"quit")) return 0;
-  }
-  }
-  return 0;
+
+    Account *account = &accounts[account_count++];
+    *account = (Account){.number = number, .balance_cents = INITIAL_BALANCE_CENTS};
+    return account;
 }
 
-int server_init()
+static bool read_line(FILE *client, char line[LINE_SIZE])
 {
-  printf("create stream socket\n");
-  mysock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (mysock < 0)
-  {
-    printf("socket call failed\n");
-  }
-  printf("fill server address with host IP and Port number\n");
-  server_addr.sin_family = AF_INET;
-  server_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-  server_addr.sin_port = htons(SERVER_PORT);
-  printf("bind the socket");
-  r = bind(mysock, (struct sockaddr*)&server_addr, sizeof(server_addr));
-  if (r<0)
-  {
-    printf("bind failed\n");
-  }
-  printf("server is listening  ...\n");
-  listen(mysock, 5); // queue length of 5
-  printf("server init done\n");
+    if (fgets(line, LINE_SIZE, client) == NULL) {
+        return false;
+    }
+
+    char *newline = strchr(line, '\n');
+    if (newline == NULL) {
+        return false;
+    }
+    *newline = '\0';
+    return true;
+}
+
+static bool handle_client(FILE *client)
+{
+    int sock = fileno(client);
+    char line[LINE_SIZE];
+    if (!read_line(client, line)) {
+        return false;
+    }
+
+    long number = strtol(line, NULL, 10);
+    if (line[0] == '\0' || line[strspn(line, "0123456789")] != '\0' ||
+        number > INT_MAX) {
+        dprintf(sock, "Invalid account number.\n");
+        return false;
+    }
+
+    Account *account = select_account((int)number);
+    if (account == NULL) {
+        dprintf(sock, "Account limit reached.\n");
+        return false;
+    }
+    if (dprintf(sock, "OK\n") < 0) {
+        return false;
+    }
+
+    while (read_line(client, line)) {
+        if (strcmp(line, "exit") == 0) {
+            dprintf(sock, "Exiting.\n");
+            return true;
+        }
+
+        int sent;
+        if (strcmp(line, "balance") == 0) {
+            sent = dprintf(sock, "Current balance: $%lld.%02lld\n",
+                           account->balance_cents / 100, account->balance_cents % 100);
+        } else {
+            sent = dprintf(sock, "Invalid command.\n");
+        }
+        if (sent < 0) {
+            break;
+        }
+    }
+
+    return false;
+}
+
+static int start_server(void)
+{
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) {
+        perror("socket");
+        return -1;
+    }
+
+    int reuse_address = 1;
+    if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse_address,
+                   sizeof(reuse_address)) < 0) {
+        perror("setsockopt");
+        close(sock);
+        return -1;
+    }
+
+    struct sockaddr_in address = {
+        .sin_family = AF_INET,
+        .sin_port = htons(SERVER_PORT),
+        .sin_addr.s_addr = htonl(INADDR_ANY)
+    };
+    if (bind(sock, (struct sockaddr *)&address, sizeof(address)) < 0 ||
+        listen(sock, 5) < 0) {
+        perror("bind/listen");
+        close(sock);
+        return -1;
+    }
+
+    printf("Server listening on port %d\n", SERVER_PORT);
+    fflush(stdout);
+    return sock;
+}
+
+int main(void)
+{
+    signal(SIGPIPE, SIG_IGN);
+    int listener = start_server();
+    if (listener < 0) {
+        return EXIT_FAILURE;
+    }
+
+    int status = EXIT_SUCCESS;
+    for (;;) {
+        int sock = accept(listener, NULL, NULL);
+        if (sock < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("accept");
+            status = EXIT_FAILURE;
+            break;
+        }
+
+        FILE *client = fdopen(sock, "r");
+        if (client == NULL) {
+            perror("fdopen");
+            close(sock);
+            continue;
+        }
+
+        bool shutdown_requested = handle_client(client);
+        fclose(client);
+        if (shutdown_requested) {
+            break;
+        }
+    }
+
+    close(listener);
+    return status;
 }
